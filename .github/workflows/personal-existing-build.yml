@@ -33,9 +33,6 @@ on:
 permissions:
   contents: read
 
-concurrency:
-  group: personal-existing-build-${{ github.ref }}
-  cancel-in-progress: false
 
 env:
   HOMEBREW_NO_AUTO_UPDATE: 1
