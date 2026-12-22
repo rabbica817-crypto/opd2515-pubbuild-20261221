@@ -233,6 +233,7 @@ def compile_record(record, src, dst, extra=(), werror=True):
     if werror:
         cmd.append('-Werror')
     cmd += ['-Wno-unused-parameter', '-Wno-unnecessary-virtual-specifier', '-Wno-c99-designator',
+            '-Wno-missing-designated-field-initializers',
             '-Wno-reorder-init-list', '-Wno-deprecated-enum-enum-conversion',
             '-I', str(ROOT / '.cache/xnu-work/osfmk'), *extra]
     dep_path = Path(str(dst) + '.d')

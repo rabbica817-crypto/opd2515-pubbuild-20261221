@@ -1,0 +1,20 @@
+{
+  "version": 1,
+  "block_bytes": 4096,
+  "image_bytes": 54525952,
+  "block_count": 13312,
+  "volume_uuid": "F2AEA010-C8EB-4AF8-92A9-4B90781CD668",
+  "generation": 1,
+  "image_sha256": "797bb1e07e354e80e75d3be2658d8f586b343dbdc05cb93cb880e772ab0d23d1",
+  "hash_table_sha256": "8e0bfe4d34f4bda99b8f04fb2dc7af157ebf587631ed093b344023c4a092ec62",
+  "trusted_key_sha256": "843da184d095915427e135cc27a3960a8b6c5009b0cedfd255097149e331905c",
+  "signature_algorithm": "RSA3072-PKCS1v1.5-SHA256",
+  "signature_verified_by_openssl": true,
+  "signature_verified_by_pure_python": true,
+  "image_modified": false,
+  "original_image_modified": false,
+  "hardware_tested": false,
+  "boot_root_authenticated": false,
+  "real_c_signature_and_block_verification": true,
+  "blocks_verified": 13312
+}

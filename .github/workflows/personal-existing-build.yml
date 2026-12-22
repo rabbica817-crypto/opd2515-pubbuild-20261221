@@ -1,0 +1,226 @@
+name: Personal Existing-User Build (macOS Boot Image)
+
+# Temporary personal cloud-macOS builder for an existing OPD2515 dual-boot user:
+# - Manual workflow_dispatch ONLY.
+# - Hard-refuses PUBLIC repositories (compliance guard).
+# - Reuses the user's own ESP runtime payloads (.gpuaddon/.trustcache/scratch-data)
+#   and user-extracted build firmware. No Mesa/Rust/Data-seed rebuild.
+# - Produces only ~184 MiB memory-only out/opd2515-stage6b.img for personal use.
+
+on:
+  workflow_dispatch:
+    inputs:
+      firmware_tag:
+        description: "Release tag holding opd2515-my-fw.tar.gz"
+        required: true
+        default: "my-device-fw"
+        type: string
+      runtime_tag:
+        description: "Release tag holding opd2515-runtime-esp.tar.gz"
+        required: true
+        default: "my-runtime"
+        type: string
+      runner:
+        description: "GitHub Apple Silicon macOS runner image"
+        required: true
+        default: "macos-26"
+        type: choice
+        options:
+          - "macos-26"
+          - "macos-15"
+          - "macos-latest"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: personal-existing-build-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  HOMEBREW_NO_AUTO_UPDATE: 1
+  HOMEBREW_NO_INSTALL_CLEANUP: 1
+  HOMEBREW_NO_ENV_HINTS: 1
+
+jobs:
+  build-boot-image:
+    name: Personal macOS Boot Image (existing ESP runtime)
+    runs-on: ${{ inputs.runner }}
+    timeout-minutes: 240
+    steps:
+      - name: Keep proprietary assets and outputs private
+        run: |
+          set -euo pipefail
+          echo "Public temporary runner: only open-source code lives here."
+          echo "Proprietary firmware, runtime payloads and the built image stay in the private repository."
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Setup Python 3.13
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+
+      - name: Free disk space on macOS runner
+        run: |
+          set -euo pipefail
+          df -h /
+          ACTIVE_DEV="$(xcode-select -p)"
+          ACTIVE_XCODE="${ACTIVE_DEV%/Contents/Developer}"
+          echo "Active Xcode: ${ACTIVE_XCODE}"
+          for x in /Applications/Xcode*.app; do
+            if [[ -d "${x}" && "${x}" != "${ACTIVE_XCODE}" ]]; then
+              echo "Removing unused ${x}..."
+              sudo rm -rf "${x}" || true
+            fi
+          done
+          sudo rm -rf /Users/runner/Library/Android /usr/local/share/android-sdk /Library/Developer/CoreSimulator/Volumes/* || true
+          df -h /
+
+      - name: Install build dependencies (no Mesa/Rust/plugin rebuild)
+        run: |
+          set -euo pipefail
+          brew install llvm lld zstd mtools dtc cmake unifdef bison ninja blacktop/tap/ipsw
+          if ! command -v unifdef >/dev/null 2>&1; then
+            brew install unifdef
+          fi
+          echo "$(brew --prefix llvm)/bin" >> "$GITHUB_PATH"
+          echo "$(brew --prefix lld)/bin" >> "$GITHUB_PATH"
+          echo "$(brew --prefix bison)/bin" >> "$GITHUB_PATH"
+
+      - name: Verify toolchain readiness
+        run: |
+          set -euo pipefail
+          sw_vers
+          uname -m
+          xcodebuild -version
+          xcode-select -p
+          python3 --version
+          LLVM_BIN="$(brew --prefix llvm)/bin"
+          missing=0
+          for tool in git make clang cmake ninja unifdef ld.lld mformat mcopy dtc zstd bison; do
+            p="$(command -v "${tool}" || true)"
+            printf '  %-18s %s\n' "${tool}" "${p:-MISSING}"
+            [[ -n "${p}" ]] || missing=1
+          done
+          for ltool in clang llvm-as llvm-objcopy llvm-nm; do
+            lp="${LLVM_BIN}/${ltool}"
+            printf '  %-18s %s\n' "llvm/${ltool}" "$([[ -x "${lp}" ]] && echo "${lp}" || echo MISSING)"
+            [[ -x "${lp}" ]] || missing=1
+          done
+          SDK="$(xcrun --sdk iphoneos --show-sdk-path)"
+          echo "  iphoneos SDK      ${SDK}"
+          exit "${missing}"
+
+      - name: Fetch and verify user-extracted build firmware
+        env:
+          GH_TOKEN: ${{ secrets.ASSET_TOKEN }}
+          PRIVATE_REPO: rabbica817-crypto/opd2515-build-20261221
+          FW_TAG: ${{ inputs.firmware_tag }}
+        run: |
+          set -euo pipefail
+          mkdir -p /tmp/opd-fw-dl /tmp/opd-fw-unpack inputs/gpu-firmware inputs/wifi-bdf
+          gh release download "${FW_TAG}" --repo "${PRIVATE_REPO}" --dir /tmp/opd-fw-dl --clobber
+          ARCHIVE="$(find /tmp/opd-fw-dl -maxdepth 1 -type f | head -n 1 || true)"
+          if [[ -z "${ARCHIVE}" ]]; then
+            echo "ERROR: No file attached to release '${FW_TAG}'." >&2
+            exit 1
+          fi
+          tar -xf "${ARCHIVE}" -C /tmp/opd-fw-unpack
+          for f in gen80900_gmu.bin gen80900_sqe.fw gen80900_zap.mbn; do
+            SRC="$(find /tmp/opd-fw-unpack -type f -name "${f}" | head -n 1 || true)"
+            [[ -n "${SRC}" ]] || { echo "ERROR: Missing GPU firmware ${f}" >&2; exit 1; }
+            cp "${SRC}" "inputs/gpu-firmware/${f}"
+          done
+          for f in bdwlan.elf regdb.bin; do
+            SRC="$(find /tmp/opd-fw-unpack -type f -name "${f}" | head -n 1 || true)"
+            [[ -n "${SRC}" ]] || { echo "ERROR: Missing Wi-Fi BDF ${f}" >&2; exit 1; }
+            cp "${SRC}" "inputs/wifi-bdf/${f}"
+          done
+          rm -rf /tmp/opd-fw-dl /tmp/opd-fw-unpack
+          python3 - <<'PY'
+          import hashlib, pathlib, sys
+          root = pathlib.Path(".")
+          for pins_rel, inp_rel in (
+              ("board/opd2515/configs/gpu-firmware.pins", "inputs/gpu-firmware"),
+              ("board/opd2515/configs/wifi-bdf.pins", "inputs/wifi-bdf"),
+          ):
+              for raw in (root / pins_rel).read_text(encoding="utf-8").splitlines():
+                  line = raw.split("#", 1)[0].strip()
+                  if not line:
+                      continue
+                  expected_sha, expected_sz, fname = line.split()
+                  p = root / inp_rel / fname
+                  actual_sz = p.stat().st_size
+                  actual_sha = hashlib.sha256(p.read_bytes()).hexdigest()
+                  if actual_sz != int(expected_sz) or actual_sha != expected_sha.lower():
+                      sys.exit(f"ERROR: Firmware pin mismatch for {fname}: size={actual_sz} sha={actual_sha}")
+                  print(f"  [PASS] {inp_rel}/{fname} ({actual_sz} B, {actual_sha[:16]}...)")
+          PY
+
+      - name: Setup UniXNU fork, fetch sources, and run defconfig
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          bash scripts/setup_build.sh
+          (cd work/UniXNU && ./unixnu fetch && ./unixnu defconfig opd2515_macos_defconfig)
+          (cd work/UniXNU && ./unixnu status || true)
+
+      - name: Stage signed VerifiedRoot policies for driver build
+        run: |
+          set -euo pipefail
+          SRC="board/opd2515/scripts/policies/macos-27.3-26C5035r"
+          DST="work/UniXNU/out/opd2515/macos-27.3-26C5035r/opd2515_macos/tree/build/verified-root-26C5035r"
+          mkdir -p "${DST}"
+          cp -R "${SRC}/." "${DST}/"
+          find "${DST}" -type f -exec ls -l {} \;
+
+      - name: Import existing ESP runtime payloads and verify readiness
+        env:
+          GH_TOKEN: ${{ secrets.ASSET_TOKEN }}
+          PRIVATE_REPO: rabbica817-crypto/opd2515-build-20261221
+          RT_TAG: ${{ inputs.runtime_tag }}
+        run: |
+          set -euo pipefail
+          mkdir -p /tmp/opd-rt-dl /tmp/opd-rt-esp
+          gh release download "${RT_TAG}" --repo "${PRIVATE_REPO}" --dir /tmp/opd-rt-dl --clobber
+          ARCHIVE="$(find /tmp/opd-rt-dl -maxdepth 1 -type f | head -n 1 || true)"
+          if [[ -z "${ARCHIVE}" ]]; then
+            echo "ERROR: No runtime archive attached to release '${RT_TAG}'." >&2
+            exit 1
+          fi
+          tar -xf "${ARCHIVE}" -C /tmp/opd-rt-esp
+          find /tmp/opd-rt-esp -maxdepth 4 -type f -print
+          python3 scripts/prepare_runtime_inputs.py import-from-esp --esp-dir /tmp/opd-rt-esp --slot stable
+          python3 scripts/prepare_runtime_inputs.py check
+
+      - name: Compile kernel, pack boot image, and run 4-gate preflight audit
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          OPD_BUILD_RELEASE: "v0.5.1"
+          OPD_BUILD_SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          OUT_BASE="work/UniXNU/out/opd2515/macos-27.3-26C5035r/opd2515_macos"
+          mkdir -p "${OUT_BASE}/package/Build/Out/AARCH64-DEBUG" "${OUT_BASE}/tree/build/DarwinBoot/DEBUG_CLANGPDB/AARCH64"
+          cp -v releases/efi/UniXNU.efi "${OUT_BASE}/package/Build/Out/AARCH64-DEBUG/UniXNU.efi"
+          cp -v releases/efi/DarwinBoot.efi "${OUT_BASE}/tree/build/DarwinBoot/DEBUG_CLANGPDB/AARCH64/DarwinBoot.efi"
+          shasum -a 256 releases/efi/UniXNU.efi releases/efi/DarwinBoot.efi
+          bash scripts/build_and_audit.sh
+          ls -l out/opd2515-stage6b.img
+          shasum -a 256 out/opd2515-stage6b.img | tee out/opd2515-stage6b.img.sha256
+          df -h /
+
+      - name: Publish boot image to private repository release
+        env:
+          GH_TOKEN: ${{ secrets.ASSET_TOKEN }}
+          PRIVATE_REPO: rabbica817-crypto/opd2515-build-20261221
+        run: |
+          set -euo pipefail
+          TAG="built-${GITHUB_RUN_ID}"
+          gh release create "${TAG}" --repo "${PRIVATE_REPO}"             --title "Personal boot image ${TAG}"             --notes "Built by temporary public runner ${GITHUB_RUN_ID}; download privately and delete repos."             out/opd2515-stage6b.img out/opd2515-stage6b.img.sha256
+          echo "PUBLISHED_PRIVATE_RELEASE=${TAG}"

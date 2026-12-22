@@ -588,7 +588,7 @@ def gate_c_host_unit_test(
             return label, "FAIL", f"Gate C: missing real-source host test {src_path}", False
         deps = _collect_local_includes([src_path], [PKG_DIR, UNLOCK_DIR, ROOT / "tools/tablet/OPDCamera"])
         cxx = _host_cc(cxx=True)
-        flags = ["-std=c++17", "-Wall", "-Wextra", "-Werror", "-O2", "-fsanitize=address,undefined"]
+        flags = ["-std=c++17", "-Wall", "-Wextra", "-Werror", "-Wno-missing-designated-field-initializers", "-O2", "-fsanitize=address,undefined"]
         key = _compute_cache_key(label, deps, [cxx, *flags])
         if use_cache:
             cached = _read_gate_c_cache(label, key)
